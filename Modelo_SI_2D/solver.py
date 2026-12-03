@@ -23,6 +23,8 @@
 #   motions. ACM TOMS, 34(3), Art. 13.
 # ============================================================================
 
+import multiprocessing                    # Pool de procesos (paralelismo real, evita el GIL)
+import os                                 # os.cpu_count(): numero de nucleos
 from dataclasses import dataclass, field  # Para estructuras de datos con campos por defecto
 
 from scipy.integrate import solve_ivp  # Integrador de ODEs
@@ -48,6 +50,47 @@ class TrajectorySegment:
 
 
 # ----------------------------------------------------------------------------
+# SimEvent: Un paso de la simulacion (para imprimir el reporte en terminal)
+# ----------------------------------------------------------------------------
+@dataclass
+class SimEvent:
+    tipo: str                                   # "integracion f(1)", "cruce", "deslizamiento", ...
+    punto: tuple[float, float]                  # Punto donde ocurre (o inicio del tramo)
+    punto_fin: tuple[float, float] | None = None  # Fin del tramo (integracion / deslizamiento)
+    duracion: float | None = None               # Tiempo transcurrido en el tramo
+    L1: float | None = None                     # Derivada de Lie L1 en el punto de la frontera
+    L2: float | None = None                     # Derivada de Lie L2 en el punto de la frontera
+    nota: str = ""                              # Detalle adicional
+
+
+# Nombre de cada clasificacion de la frontera para el reporte
+_NOMBRE_FRONTERA = {
+    SwitchType.CROSSING: "cruce (Sigma_c)",
+    SwitchType.SLIDING: "llega a Sigma_s",
+    SwitchType.ESCAPING: "escape (Sigma_e)",
+    SwitchType.TANGENCY: "tangencia",
+}
+
+
+def _frontier_event(analysis, x: float, w: float) -> SimEvent:
+    """Evento de contacto con la frontera, con sus derivadas de Lie."""
+    return SimEvent(_NOMBRE_FRONTERA[analysis.switch_type], (float(x), w),
+                    L1=float(analysis.L1), L2=float(analysis.L2))
+
+
+def _sliding_event(x0: float, slide, w: float) -> SimEvent:
+    """Evento de deslizamiento sobre y = w, indicando por donde termina."""
+    if slide.reached_T1:
+        nota = "sale por T1"
+    elif slide.reached_T2:
+        nota = "sale por T2"
+    else:
+        nota = "no alcanza T1 ni T2 (converge al pseudo-equilibrio)"
+    return SimEvent("deslizamiento", (float(x0), w), (float(slide.x_fin), w),
+                    duracion=float(slide.t_traj[-1]), nota=nota)
+
+
+# ----------------------------------------------------------------------------
 # SimulationResult: Almacena el resultado completo de una simulacion
 # ----------------------------------------------------------------------------
 @dataclass
@@ -62,6 +105,10 @@ class SimulationResult:
     final_point: tuple[float, float] = (0.0, 0.0)
     # Numero total de commutaciones realizadas
     num_switches: int = 0
+    # Bitacora de pasos (integraciones, cruces, deslizamientos, tangencias)
+    events: list[SimEvent] = field(default_factory=list)
+    # Motivo por el que termino la simulacion
+    end_reason: str = "se alcanzo max_switches"
 
 
 # ----------------------------------------------------------------------------
@@ -122,6 +169,7 @@ def simulate(x0: float, y0: float, fp: FilippovParams,
 
             # Clasificar el punto en la frontera
             analysis = compute_switching_analysis(x_act, fp.w, fp)
+            result.events.append(_frontier_event(analysis, x_act, fp.w))
 
             if analysis.switch_type == SwitchType.SLIDING:
                 # Estamos en la frontera y es zona de sliding
@@ -135,12 +183,14 @@ def simulate(x0: float, y0: float, fp: FilippovParams,
                     segment_type="sliding",
                 ))
 
+                result.events.append(_sliding_event(x_act, slide, fp.w))
+
                 # Actualizar posicion al final del sliding
                 x_act = slide.x_fin
 
                 # Evaluar la frontera en el punto final para decidir a que lado salir
                 l_after = compute_switching_analysis(x_act, fp.w, fp)
-                if l_after.f1_y > 0:
+                if l_after.L1 > 0:
                     y_act = fp.w + sp.eps  # f1 apunta hacia arriba -> salir arriba
                 else:
                     y_act = fp.w - sp.eps  # f1 apunta hacia abajo -> salir abajo
@@ -151,16 +201,21 @@ def simulate(x0: float, y0: float, fp: FilippovParams,
 
                 # Determinar cual campo esta mas cerca de ser tangente
                 # y usar el signo del otro para decidir la direccion
-                if abs(analysis.f1_y) < abs(analysis.f2_y):
+                if abs(analysis.L1) < abs(analysis.L2):
                     # f1 es mas tangente -> usar el signo de f2
-                    y_act = fp.w + sp.eps if analysis.f2_y > 0 else fp.w - sp.eps
+                    y_act = fp.w + sp.eps if analysis.L2 > 0 else fp.w - sp.eps
                 else:
                     # f2 es mas tangente -> usar el signo de f1
-                    y_act = fp.w + sp.eps if analysis.f1_y > 0 else fp.w - sp.eps
+                    y_act = fp.w + sp.eps if analysis.L1 > 0 else fp.w - sp.eps
+
+            elif analysis.switch_type == SwitchType.ESCAPING:
+                # Sigma_e: ambos campos se alejan de la frontera (solucion
+                # no unica); por convencion se sigue f2 hacia arriba (L2 > 0)
+                y_act = fp.w + sp.eps
 
             else:
                 # Crossing en la frontera: empujar al otro lado
-                if analysis.f1_y > 0:
+                if analysis.L1 > 0:
                     y_act = fp.w + sp.eps  # Empujar hacia arriba
                 else:
                     y_act = fp.w - sp.eps  # Empujar hacia abajo
@@ -206,6 +261,7 @@ def simulate(x0: float, y0: float, fp: FilippovParams,
 
         # Verificar si la integracion fallo o no produjo puntos suficientes
         if sol.status < 0 or len(sol.y[0]) <= 1:
+            result.end_reason = "integracion fallida o sin avance"
             break  # Integracion fallida o trivial
 
         # ================================================================
@@ -216,6 +272,10 @@ def simulate(x0: float, y0: float, fp: FilippovParams,
             y=sol.y[1].tolist(),     # Coordenadas y (convierte numpy a lista)
             segment_type=seg_type,   # "sistema1" o "sistema2"
         ))
+        result.events.append(SimEvent(
+            "integracion f(1)" if seg_type == "sistema1" else "integracion f(2)",
+            (float(x_act), float(y_act)), (float(sol.y[0][-1]), float(sol.y[1][-1])),
+            duracion=float(sol.t[-1])))
 
         # ================================================================
         # PASO 5: Detectar si hubo cruce de frontera
@@ -228,6 +288,8 @@ def simulate(x0: float, y0: float, fp: FilippovParams,
 
         if not event_ocurrido:
             # No hubo cruce: la trayectoria se quedo en la misma region
+            campo = "f(1)" if seg_type == "sistema1" else "f(2)"
+            result.end_reason = f"sin mas cruces: permanece en {campo} hasta t_max"
             break  # Terminar esta condicion inicial
 
         # ================================================================
@@ -242,6 +304,7 @@ def simulate(x0: float, y0: float, fp: FilippovParams,
         # PASO 7: Clasificar el punto de cruce en la frontera
         # ================================================================
         analysis = compute_switching_analysis(x_act, fp.w, fp)
+        result.events.append(_frontier_event(analysis, x_act, fp.w))
 
         if analysis.switch_type == SwitchType.CROSSING:
             # CRUZAR: ambos campos apuntan al mismo lado
@@ -262,12 +325,14 @@ def simulate(x0: float, y0: float, fp: FilippovParams,
                 segment_type="sliding",
             ))
 
+            result.events.append(_sliding_event(x_act, slide, fp.w))
+
             # Actualizar posicion al final del sliding
             x_act = slide.x_fin
 
             # Evaluar donde termino el sliding para decidir a que lado salir
             l_fin = compute_switching_analysis(x_act, fp.w, fp)
-            if l_fin.f1_y > 0:
+            if l_fin.L1 > 0:
                 y_act = fp.w + sp.eps  # Salir hacia arriba
             else:
                 y_act = fp.w - sp.eps  # Salir hacia abajo
@@ -277,10 +342,15 @@ def simulate(x0: float, y0: float, fp: FilippovParams,
             result.tangent_hits.append((x_act, fp.w))
 
             # Decidir a que lado salir basandose en el signo del otro campo
-            if abs(analysis.f1_y) < abs(analysis.f2_y):
-                y_act = fp.w + sp.eps if analysis.f2_y > 0 else fp.w - sp.eps
+            if abs(analysis.L1) < abs(analysis.L2):
+                y_act = fp.w + sp.eps if analysis.L2 > 0 else fp.w - sp.eps
             else:
-                y_act = fp.w + sp.eps if analysis.f1_y > 0 else fp.w - sp.eps
+                y_act = fp.w + sp.eps if analysis.L1 > 0 else fp.w - sp.eps
+
+        elif analysis.switch_type == SwitchType.ESCAPING:
+            # Inalcanzable desde una region (ambos campos se alejan de
+            # Sigma_e); se mantiene por completitud: sigue f2 hacia arriba
+            y_act = fp.w + sp.eps
 
         # Incrementar contador de switches
         result.num_switches += 1
@@ -289,8 +359,50 @@ def simulate(x0: float, y0: float, fp: FilippovParams,
         # PASO 8: Verificar que la trayectoria este dentro del dominio
         # ================================================================
         if not (dp.ax <= x_act <= dp.bx and dp.ay <= y_act <= dp.by):
+            result.end_reason = "sale del dominio"
             break  # La trayectoria salio del plano de fase
 
-    # Guardar el punto final de la simulacion
-    result.final_point = (x_act, y_act)
+    # Guardar el punto final de la simulacion: el ultimo segmento integrado
+    # manda (si no hubo cruce final, x_act/y_act aun apuntan al inicio del tramo)
+    if result.segments:
+        last = result.segments[-1]
+        x_act, y_act = last.x[-1], last.y[-1]
+    result.final_point = (float(x_act), float(y_act))
     return result
+
+
+# ----------------------------------------------------------------------------
+# Simulacion por lotes: serial o en paralelo con multiprocessing
+# ----------------------------------------------------------------------------
+# Cada condicion inicial es independiente, asi que se pueden simular en
+# procesos separados. Cada proceso tiene su propio interprete y su propio
+# GIL, lo que permite usar varios nucleos a la vez.
+#
+# Requisitos en Windows (metodo de arranque "spawn"):
+#   - La funcion que ejecuta cada proceso debe estar a nivel de modulo
+#     (_simulate_task) para poder serializarla con pickle.
+#   - El script que llama a simulate_many debe tener el guard
+#     if __name__ == "__main__": (main.py ya lo tiene), porque cada proceso
+#     hijo vuelve a importar el modulo principal.
+def _simulate_task(args) -> SimulationResult:
+    # args = (x0, y0, fp, dp, sp); *args los pasa como argumentos posicionales
+    return simulate(*args)
+
+
+def simulate_many(initial_conditions, fp: FilippovParams, dp: DomainParams,
+                  sp: SolverParams) -> list[SimulationResult]:
+    """Simula todas las CI. Devuelve los resultados en el mismo orden."""
+    # Una tupla de argumentos por condicion inicial
+    tasks = [(x0, y0, fp, dp, sp) for x0, y0 in initial_conditions]
+
+    if sp.backend == "serial" or len(tasks) <= 1:
+        return [_simulate_task(t) for t in tasks]
+    if sp.backend != "processes":
+        raise ValueError(f"backend desconocido: {sp.backend!r} (use 'serial' o 'processes')")
+
+    # No tiene sentido abrir mas procesos que tareas
+    n = min(sp.n_workers or os.cpu_count() or 1, len(tasks))
+    # "with" cierra el pool al terminar; pool.map reparte las tareas entre los
+    # procesos y conserva el orden de initial_conditions en el resultado
+    with multiprocessing.Pool(processes=n) as pool:
+        return pool.map(_simulate_task, tasks)
