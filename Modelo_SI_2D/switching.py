@@ -1,20 +1,25 @@
 # switching.py
 # ============================================================================
-# Este archivo implementa el analisis de conmutacion de Filippov.
+# Este archivo implementa el analisis de conmutacion de Filippov usando las
+# "derivadas de Lie" (Articulo con Dylber_261028_172735.pdf).
 #
-# En un sistema Filippov, la frontera H(x,y) = 0 divide el plano en
-# regiones con dinamicas distintas. En cada punto de la frontera, se
-# evaluan las proyecciones de ambos campos vectoriales sobre el gradiente
-# de H para clasificar el comportamiento:
+# En un sistema Filippov, la frontera Sigma: H(x,y) = 0 divide el plano en
+# regiones con dinamicas distintas. Sobre Sigma se definen las derivadas de
+# Lie de H a lo largo de cada campo:
 #
-#   l = <nablaH, f(1)> * <nablaH, f(2)>
+#   L1 = L_{f1} H = <nablaH, f(1)>,   L2 = L_{f2} H = <nablaH, f(2)>
 #
-# Donde nablaH es el gradiente de la funcion de conmutacion H.
+# Con H = y - w y nablaH = (0, 1), sobre la frontera y = w:
+#   L1 = (mu+theta)*w*(R0*x - 1)
+#   L2 = (mu+theta)*w*(R0*x - 1) - u
 #
-# Clasificacion (Piiroinen & Kuznetsov, 2008):
-#   - l > 0: CROSSING - ambos campos apuntan al mismo lado de la frontera
-#   - l < 0: SLIDING  - los campos apuntan en direcciones opuestas
-#   - l = 0: TANGENCY - un campo es tangente a la frontera
+# Clasificacion:
+#   - L1*L2 > 0         : CROSSING (Sigma_c) - ambos campos al mismo lado
+#   - L1 > 0 y L2 < 0   : SLIDING  (Sigma_s) - deslizamiento atractivo
+#   - L1 < 0 y L2 > 0   : ESCAPING (Sigma_e) - deslizamiento repulsivo (escape)
+#   - L1*L2 = 0         : TANGENCY - un campo es tangente a la frontera
+# Como L2 = L1 - u, con u > 0 siempre L2 < L1 y Sigma_e es vacia; se
+# clasifica igual para que el codigo sea valido con cualquier u.
 #
 # Referencia:
 #   Piiroinen, P.T. & Kuznetsov, Y.A. (2008). An event-driven method
@@ -36,8 +41,9 @@ from parameters import FilippovParams                # Parametros del modelo
 # un nombre (CROSSING) y un valor ("crossing"). Esto permite comparaciones
 # tipo-safe en vez de usar strings sueltos.
 class SwitchType(Enum):
-    CROSSING = "crossing"  # La trayectoria cruza la frontera sin quedar atrapada
-    SLIDING = "sliding"    # La trayectoria queda atrapada sobre la frontera
+    CROSSING = "crossing"  # Sigma_c: la trayectoria cruza la frontera
+    SLIDING = "sliding"    # Sigma_s: la trayectoria queda atrapada sobre la frontera
+    ESCAPING = "escaping"  # Sigma_e: ambos campos se alejan de la frontera
     TANGENCY = "tangency"  # Un campo vectorial es tangente a la frontera
 
 
@@ -49,68 +55,46 @@ class SwitchType(Enum):
 # no las modificamos despues de crearlas).
 @dataclass
 class SwitchAnalysis:
-    L: float            # Producto de proyecciones: l = f1_y * f2_y
-    f1_y: float         # Componente y del Sistema 1 evaluada en la frontera
-    f2_y: float         # Componente y del Sistema 2 evaluada en la frontera
-    switch_type: SwitchType  # Clasificacion: CROSSING, SLIDING o TANGENCY
+    L1: float           # Derivada de Lie L_{f1} H = <nablaH, f(1)> (= f1_y en y = w)
+    L2: float           # Derivada de Lie L_{f2} H = <nablaH, f(2)> (= f2_y en y = w)
+    switch_type: SwitchType  # Clasificacion: CROSSING, SLIDING, ESCAPING o TANGENCY
+
+    @property
+    def L(self) -> float:
+        """Producto L1*L2 (criterio de cruce)."""
+        return self.L1 * self.L2
 
 
 # ----------------------------------------------------------------------------
-# compute_switching_analysis: Funcion principal de clasificacion
+# lie_derivatives: L1 y L2 sobre la frontera y = w
 # ----------------------------------------------------------------------------
-# Evalua ambos campos vectoriales sobre la frontera y = w y calcula el
-# producto de sus proyecciones sobre nablaH = (0, 1).
-#
-# Con H(x,y) = y - w:
-#   nablaH = (dH/dx, dH/dy) = (0, 1)
-#
-# Por lo tanto:
-#   <nablaH, f(1)> = 0*f1_x + 1*f1_y = f1_y
-#   <nablaH, f(2)> = 0*f2_x + 1*f2_y = f2_y
-#   l = f1_y * f2_y
-#
+# Con nablaH = (0, 1): <nablaH, f> = 0*f_x + 1*f_y = f_y, evaluada en y = w.
+def lie_derivatives(x: float, w: float, p: FilippovParams) -> tuple[float, float]:
+    """Derivadas de Lie (L1, L2) de H = y - w a lo largo de f(1) y f(2)."""
+    L1 = vector_field_1(x, w, p)[1]   # (mu+theta)*w*(R0*x - 1)
+    L2 = vector_field_2(x, w, p)[1]   # L1 - u
+    return L1, L2
+
+
+# ----------------------------------------------------------------------------
+# compute_switching_analysis: Clasificacion de un punto de la frontera
+# ----------------------------------------------------------------------------
 # Geometricamente:
-#   - f1_y > 0 y f2_y > 0: ambos apuntan hacia arriba (l > 0, crossing)
-#   - f1_y > 0 y f2_y < 0: f1 arriba, f2 abajo (l < 0, sliding)
-#   - f1_y = 0: f1 es tangente a la frontera (punto T1)
-#   - f2_y = 0: f2 es tangente a la frontera (punto T2)
-#
-# Parametros:
-#   x: Coordenada x del punto en la frontera
-#   w: Valor de la frontera (y = w)
-#   p: Parametros del modelo
-#
-# Retorna: Objeto SwitchAnalysis con l, las proyecciones y la clasificacion
+#   - L1 > 0 y L2 > 0 (o ambos < 0): los dos campos cruzan (Sigma_c)
+#   - L1 > 0 y L2 < 0: f1 sube, f2 baja -> la trayectoria queda atrapada (Sigma_s)
+#   - L1 < 0 y L2 > 0: f1 baja, f2 sube -> ambos se alejan (Sigma_e)
+#   - L1 = 0: f1 tangente (punto T1); L2 = 0: f2 tangente (punto T2)
 def compute_switching_analysis(x: float, w: float, p: FilippovParams) -> SwitchAnalysis:
-    """Calcula l = <nablaH, f(1)> * <nablaH, f(2)> y clasifica el punto.
+    """Calcula las derivadas de Lie L1, L2 y clasifica el punto (x, w)."""
+    L1, L2 = lie_derivatives(x, w, p)
 
-    Con H = y - w, nablaH = (0, 1), entonces:
-        l = f1_y(x, w) * f2_y(x, w)
-
-    Referencia: Piiroinen & Kuznetsov (2008), Ecs. (8)-(10).
-    """
-
-    # Evalua vector_field_1 en (x, w) y toma la componente y (indice [1])
-    # vector_field_1 retorna [dxdt, dydt], entonces [1] es dydt = f1_y
-    f1_y = vector_field_1(x, w, p)[1]
-
-    # Evalua vector_field_2 en (x, w) y toma la componente y (indice [1])
-    # vector_field_2 retorna [dxdt, dydt], entonces [1] es dydt = f2_y
-    f2_y = vector_field_2(x, w, p)[1]
-
-    # Producto de las proyecciones: este es el criterio de Filippov
-    L = f1_y * f2_y
-
-    # Clasificacion basada en el signo de l
-    if L > 0:
-        # Ambos campos apuntan al mismo lado de la frontera
-        stype = SwitchType.CROSSING
-    elif L < 0:
-        # Los campos apuntan en direcciones opuestas -> sliding
-        stype = SwitchType.SLIDING
+    if L1 * L2 > 0:
+        stype = SwitchType.CROSSING    # Sigma_c
+    elif L1 > 0 and L2 < 0:
+        stype = SwitchType.SLIDING     # Sigma_s
+    elif L1 < 0 and L2 > 0:
+        stype = SwitchType.ESCAPING    # Sigma_e
     else:
-        # Al menos uno de los campos es tangente a la frontera
-        stype = SwitchType.TANGENCY
+        stype = SwitchType.TANGENCY    # L1 = 0 o L2 = 0
 
-    # Retorna el resultado completo del analisis
-    return SwitchAnalysis(L=L, f1_y=f1_y, f2_y=f2_y, switch_type=stype)
+    return SwitchAnalysis(L1=L1, L2=L2, switch_type=stype)

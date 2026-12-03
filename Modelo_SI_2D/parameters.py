@@ -96,3 +96,17 @@ class SolverParams:
     #     Si |f_y| < tol, se considera que el campo vectorial es tangente
     #     a la frontera (una de las proyecciones es practicamente cero).
     tol: float = 1e-8
+
+    # backend: como simular varias condiciones iniciales en simulate_many.
+    #     "serial"    -> una tras otra en este proceso (lo mejor con pocas CI)
+    #     "processes" -> en paralelo con multiprocessing.Pool: cada proceso es
+    #                    un interprete aparte con su propio GIL, asi que se
+    #                    usan varios nucleos de verdad. En Windows cada proceso
+    #                    tarda ~0.5 s en arrancar (importa NumPy/SciPy), por lo
+    #                    que solo compensa con muchas CI (decenas o mas).
+    #     No se ofrecen hilos: el integrador llama a funciones Python puras y
+    #     el GIL los serializa (medido en el 3D: hilos ~2x MAS lentos).
+    backend: str = "serial"
+
+    # n_workers: numero de procesos. None -> os.cpu_count() (todos los nucleos)
+    n_workers: int | None = None

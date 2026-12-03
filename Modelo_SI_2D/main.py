@@ -12,7 +12,8 @@
 import matplotlib.pyplot as plt  # Para mostrar la grafica
 
 from parameters import DomainParams, FilippovParams, SolverParams  # Configuracion
-from solver import simulate                   # Funcion de simulacion
+from report import print_report               # Reporte en terminal
+from solver import simulate_many              # Simulacion por lotes (serial / procesos)
 from visualization import plot_phase_portrait  # Funcion de graficacion
 
 
@@ -24,7 +25,9 @@ def main():
     # definidos en parameters.py. frozen=True impide modificarlos.
     fp = FilippovParams()  # Parametros del modelo (R0, mu, theta, u, w)
     dp = DomainParams()    # Limites del dominio [0,1] x [0,1]
-    sp = SolverParams()    # Parametros del integrador
+    # Parametros del integrador. backend="serial" para pocas CI;
+    # "processes" compensa con muchas (ver bench.py)
+    sp = SolverParams(backend="serial")
 
     # ================================================================
     # PASO 2: Definir las condiciones iniciales
@@ -41,12 +44,12 @@ def main():
     # ================================================================
     # PASO 3: Ejecutar la simulacion para cada condicion inicial
     # ================================================================
-    trajectories = []  # Lista para almacenar los resultados
-    for x0, y0 in initial_conditions:
-        # simulate() ejecuta el bucle event-driven de Filippov
-        # y retorna un SimulationResult con todos los segmentos
-        result = simulate(x0, y0, fp, dp, sp)
-        trajectories.append(result)
+    # simulate_many ejecuta el bucle event-driven de Filippov para cada CI,
+    # una tras otra (backend="serial") o en paralelo (backend="processes")
+    trajectories = simulate_many(initial_conditions, fp, dp, sp)
+
+    # Reporte en terminal: equilibrios, puntos tangentes y pasos de cada CI
+    print_report(fp, trajectories)
 
     # ================================================================
     # PASO 4: Generar la grafica del retrato de fase
